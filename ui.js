@@ -322,6 +322,21 @@
       color: #6b7280;
     }
 
+    #yuque-export-panel .ye-status details {
+      margin-top: 6px;
+    }
+
+    #yuque-export-panel .ye-status summary {
+      cursor: pointer;
+    }
+
+    #yuque-export-panel .ye-status ul {
+      max-height: 120px;
+      overflow: auto;
+      padding-left: 18px;
+      overflow-wrap: anywhere;
+    }
+
     #yuque-export-icon {
       width: 40px;
       height: 40px;
@@ -545,6 +560,47 @@
     statusEl.style.display = 'none';
   }
 
+  function showBatchResult(response) {
+    if (!response) {
+      showStatus('批量导出失败：后台未返回结果', 'error');
+      return;
+    }
+
+    const { count = 0, failedBooks = [], failedDocuments = [], unconfirmedDocuments = [], error } = response;
+    if (response.success) {
+      showStatus(`批量导出完成！已下载 ${count} 个文件`, 'success');
+      return;
+    }
+
+    const hasFailures = Boolean(error || failedBooks.length || failedDocuments.length);
+    const heading = count ? '批量导出部分完成' : hasFailures ? '批量导出失败' : '下载结果待确认';
+    const counts = [`已下载 ${count} 个文件`];
+    if (failedBooks.length) counts.push(`${failedBooks.length} 个知识库读取失败`);
+    if (failedDocuments.length) counts.push(`${failedDocuments.length} 篇文档失败`);
+    if (unconfirmedDocuments.length) counts.push(`${unconfirmedDocuments.length} 篇下载未确认`);
+    showStatus(`${heading}：${counts.join('，')}`, hasFailures ? 'error' : 'info');
+
+    const messages = [
+      ...failedBooks.map(item => `${item.bookName}：${item.error}`),
+      ...failedDocuments.map(item => `${item.bookName} / ${item.title}：${item.error}`),
+      ...unconfirmedDocuments.map(item => `${item.bookName} / ${item.title}：${item.error}`)
+    ];
+    if (error) messages.unshift(error);
+    if (messages.length === 0) return;
+
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = '查看失败和未确认项';
+    const list = document.createElement('ul');
+    for (const message of messages) {
+      const item = document.createElement('li');
+      item.textContent = message;
+      list.appendChild(item);
+    }
+    details.append(summary, list);
+    statusEl.appendChild(details);
+  }
+
   async function getCookies() {
     return document.cookie;
   }
@@ -646,17 +702,22 @@
   }
 
   refreshBtn.addEventListener('click', async () => {
-    try {
-      refreshBtn.disabled = true;
-      refreshBtn.textContent = '加载中...';
+    if (isExporting || refreshBtn.disabled) return;
 
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = '加载中...';
+    hideStatus();
+    books = [];
+    bookListEl.textContent = '';
+    selectAllEl.style.display = 'none';
+    updateSelectedBooks();
+
+    try {
       books = await getBookStacks();
       renderBookList(books);
-
-      refreshBtn.disabled = false;
-      refreshBtn.innerHTML = '&#128260; 加载知识库';
     } catch (error) {
-      bookListEl.innerHTML = `<div style="padding: 20px; text-align: center; color: #dc2626; font-size: 12px;">加载失败: ${error.message}</div>`;
+      showStatus(`加载失败: ${error.message}`, 'error');
+    } finally {
       refreshBtn.disabled = false;
       refreshBtn.innerHTML = '&#128260; 加载知识库';
     }
@@ -704,11 +765,7 @@
         });
       });
 
-      if (response && response.success) {
-        showStatus(`批量导出完成！已下载 ${response.count} 个文件`, 'success');
-      } else {
-        showStatus(`批量导出失败: ${response?.error || '未知错误'}`, 'error');
-      }
+      showBatchResult(response);
 
       progressResetTimer = setTimeout(() => {
         progressBar.classList.remove('active');
