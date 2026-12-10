@@ -8,6 +8,8 @@
 
   let selectedBooks = [];
   let books = [];
+  let isExporting = false;
+  let progressResetTimer;
 
   const iconUrl = chrome.runtime.getURL('icons/icon128.png');
 
@@ -639,7 +641,7 @@
       const totalDocs = selectedBooks.reduce((sum, b) => sum + b.items_count, 0);
       selectedHint.textContent = `已选择 ${selectedBooks.length} 个知识库 (${totalDocs} 篇)`;
       selectedHint.style.color = '#374151';
-      exportBtn.disabled = false;
+      exportBtn.disabled = isExporting;
     }
   }
 
@@ -661,6 +663,8 @@
   });
 
   exportBtn.addEventListener('click', async () => {
+    if (isExporting) return;
+
     if (selectedBooks.length === 0) {
       showStatus('请先选择知识库', 'error');
       return;
@@ -678,24 +682,27 @@
       concurrency: parseInt(document.getElementById('ye-rate-limit').value, 10) || 1,
     };
 
+    isExporting = true;
     exportBtn.disabled = true;
     refreshBtn.disabled = true;
+    clearTimeout(progressResetTimer);
+    hideStatus();
+    progressFill.style.width = '0%';
     progressBar.classList.add('active');
     progressText.textContent = '正在启动下载任务...';
 
-    chrome.runtime.sendMessage({
-      action: 'batchExport',
-      books: selectedBooks,
-      options: options
-    }, (response) => {
-      exportBtn.disabled = false;
-      refreshBtn.disabled = false;
-
-      if (chrome.runtime.lastError) {
-        showStatus(`错误: ${chrome.runtime.lastError.message}`, 'error');
-        progressBar.classList.remove('active');
-        return;
-      }
+    try {
+      const response = await new Promise((resolve, reject) => {
+        chrome.runtime.sendMessage({
+          action: 'batchExport',
+          books: selectedBooks,
+          options: options
+        }, (result) => {
+          const error = chrome.runtime?.lastError;
+          if (error) reject(new Error(error.message));
+          else resolve(result);
+        });
+      });
 
       if (response && response.success) {
         showStatus(`批量导出完成！已下载 ${response.count} 个文件`, 'success');
@@ -703,39 +710,31 @@
         showStatus(`批量导出失败: ${response?.error || '未知错误'}`, 'error');
       }
 
-      setTimeout(() => {
+      progressResetTimer = setTimeout(() => {
         progressBar.classList.remove('active');
         progressFill.style.width = '0%';
       }, 3000);
-    });
-
-    showStatus('下载任务已启动', 'info');
+    } catch (error) {
+      progressBar.classList.remove('active');
+      if (!chrome.runtime?.id || /Extension context invalidated/i.test(error.message)) {
+        showStatus('扩展已重新加载或更新，请刷新语雀页面后重新导出。', 'error');
+      } else {
+        showStatus(`下载失败: ${error.message}`, 'error');
+      }
+    } finally {
+      isExporting = false;
+      exportBtn.disabled = selectedBooks.length === 0;
+      refreshBtn.disabled = false;
+    }
   });
 
   chrome.runtime.onMessage.addListener((message) => {
-    if (message.action === 'batchProgress') {
-      const { bookName, current, total, bookIndex, bookTotal, filename, done, bookDone, successCount, error } = message;
+    if (!isExporting || message.action !== 'batchProgress' || message.done) return;
 
-      if (done) {
-        exportBtn.disabled = false;
-        refreshBtn.disabled = false;
-
-        if (error) {
-          showStatus(`下载失败: ${error}`, 'error');
-        } else if (successCount !== undefined) {
-          showStatus(`批量导出完成！已下载 ${successCount} 个文件`, 'success');
-        }
-
-        setTimeout(() => {
-          progressBar.classList.remove('active');
-          progressFill.style.width = '0%';
-        }, 3000);
-      } else {
-        const percent = (current / total) * 100;
-        progressFill.style.width = `${percent}%`;
-        const prefix = bookTotal > 1 ? `[${bookIndex}/${bookTotal} ${bookName}] ` : '';
-        progressText.textContent = `${prefix}${current}/${total} - ${filename || '处理中...'}`;
-      }
-    }
+    const { bookName, current, total, bookIndex, bookTotal, filename } = message;
+    const percent = (current / total) * 100;
+    progressFill.style.width = `${percent}%`;
+    const prefix = bookTotal > 1 ? `[${bookIndex}/${bookTotal} ${bookName}] ` : '';
+    progressText.textContent = `${prefix}${current}/${total} - ${filename || '处理中...'}`;
   });
 })();

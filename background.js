@@ -179,6 +179,7 @@ async function handleBatchExport(request) {
       totalCount += docs.length;
 
       const ctx = {
+        tabId,
         finished: 0,
         total: docs.length,
         bookName: currentBook.name,
@@ -186,13 +187,22 @@ async function handleBatchExport(request) {
         bookTotal: bookList.length,
       };
 
+      sendProgress(tabId, {
+        bookName: ctx.bookName,
+        current: 0,
+        total: ctx.total,
+        bookIndex: ctx.bookIndex,
+        bookTotal: ctx.bookTotal,
+        filename: '正在导出...'
+      });
+
       const results = await mapWithConcurrency(docs, concurrency, (doc) => downloadSingleDoc(doc, {
         currentBook, docPathMap, username, options, cookieHeader, ctx,
       }), batchGapMs);
       const successCount = results.filter(Boolean).length;
       totalSuccess += successCount;
 
-      sendProgress({
+      sendProgress(tabId, {
         bookName: currentBook.name,
         current: docs.length,
         total: docs.length,
@@ -204,7 +214,7 @@ async function handleBatchExport(request) {
       });
     }
 
-    sendProgress({
+    sendProgress(tabId, {
       current: totalCount,
       total: totalCount,
       filename: '全部完成',
@@ -216,7 +226,7 @@ async function handleBatchExport(request) {
 
   } catch (error) {
 
-    sendProgress({
+    sendProgress(tabId, {
       error: error.message,
       done: true,
     });
@@ -225,12 +235,14 @@ async function handleBatchExport(request) {
   }
 }
 
-function sendProgress(data) {
-  chrome.runtime.sendMessage({
+function sendProgress(tabId, data) {
+  if (tabId == null) return;
+
+  chrome.tabs.sendMessage(tabId, {
     action: 'batchProgress',
     ...data
   }).catch(() => {
-    // Popup may be closed
+    // The originating tab may have closed or navigated away.
   });
 }
 
@@ -270,7 +282,8 @@ async function downloadSingleDoc(doc, ctx) {
 
   try {
     const format = options.format || 'markdown';
-    const isExport = ['pdf', 'word', 'jpg'].includes(format);
+    const isMarkdown = format === 'markdown';
+    const isExport = isMarkdown || ['pdf', 'word', 'jpg'].includes(format);
 
     let filePath = sanitizeFilename(currentBook.name);
     if (tocInfo?.path) {
@@ -278,24 +291,40 @@ async function downloadSingleDoc(doc, ctx) {
     }
 
     if (isExport) {
-      const fileExt = `.${format}`;
+      const fileExt = isMarkdown ? '.md' : `.${format}`;
       filePath += '/' + sanitizeFilename(doc.title || '未命名') + fileExt;
 
       const exportPayload = { type: format, force: 0 };
-      if (format === 'pdf' && options.toc) {
+      if (isMarkdown) {
+        const markdownOptions = { latexType: options.latexcode ? 2 : 1 };
+        if (options.anchor) markdownOptions.enableAnchor = 1;
+        if (options.linebreak) markdownOptions.enableBreak = 1;
+        if (options.useMdai) markdownOptions.useMdai = 1;
+        exportPayload.options = JSON.stringify(markdownOptions);
+      } else if (format === 'pdf' && options.toc) {
         exportPayload.options = JSON.stringify({ enableToc: 1 });
       }
 
+      const csrfToken = cookieHeader.match(/(?:^|;\s*)yuque_ctoken=([^;]+)/)?.[1];
+      const exportHeaders = {
+        'accept': 'application/json',
+        'content-type': 'application/json',
+        'cookie': cookieHeader,
+        'referer': `https://www.yuque.com/${username}/${currentBook.slug}`,
+        'x-requested-with': 'XMLHttpRequest'
+      };
+      if (csrfToken) exportHeaders['x-csrf-token'] = csrfToken;
+
+      // Markdown 与语雀网页使用相同的轮询间隔和等待上限。
+      const pollIntervalMs = isMarkdown ? 5000 : 3000;
+      const maxAttempts = isMarkdown ? 132 : 3;
       let exportResult = null;
-      for (let retry = 0; retry < 3; retry++) {
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
         const exportResponse = await fetch(`https://www.yuque.com/api/docs/${doc.id}/export`, {
           method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'cookie': cookieHeader,
-            'referer': `https://www.yuque.com/${username}/${currentBook.slug}`,
-          },
-          body: JSON.stringify(exportPayload),
+          credentials: 'include',
+          headers: exportHeaders,
+          body: JSON.stringify(exportPayload)
         });
 
         if (!exportResponse.ok) {
@@ -303,12 +332,16 @@ async function downloadSingleDoc(doc, ctx) {
         }
 
         const exportData = await exportResponse.json();
-        if (exportData.data?.state === 'success') {
-          exportResult = exportData.data;
+        const result = exportData.data;
+        if (result?.state === 'success') {
+          exportResult = result;
           break;
         }
+        if (result?.state === 'error') {
+          throw new Error(result.error || result.message || '语雀导出失败');
+        }
 
-        await new Promise(resolve => setTimeout(resolve, 3000));
+        if (attempt + 1 < maxAttempts) await sleep(pollIntervalMs);
       }
 
       if (!exportResult?.url) {
@@ -333,38 +366,23 @@ async function downloadSingleDoc(doc, ctx) {
       });
 
     } else {
-      const isLake = format === 'lake';
-      const fileExt = isLake ? '.lake' : '.md';
-      filePath += '/' + sanitizeFilename(doc.title || '未命名') + fileExt;
+      filePath += '/' + sanitizeFilename(doc.title || '未命名') + '.lake';
+      const downloadUrl = `https://www.yuque.com/${username}/${currentBook.slug}/${doc.slug}/lake?attachment=1`;
 
-      const downloadUrl = `https://www.yuque.com/${username}/${currentBook.slug}/${doc.slug}/${isLake ? 'lake' : 'markdown'}`;
-      const params = new URLSearchParams();
-      params.set('attachment', '1');
-      if (!isLake) {
-        if (options.anchor) params.set('anchor', '1');
-        if (options.linebreak) params.set('linebreak', '1');
-        if (options.latexcode) params.set('latexcode', '1');
-        if (options.useMdai) params.set('useMdai', '1');
-      }
-
-      const markdownResponse = await fetch(`${downloadUrl}?${params}`, {
+      const lakeResponse = await fetch(downloadUrl, {
         headers: {
           'accept': 'application/json',
           'cookie': cookieHeader,
-          'referer': `https://www.yuque.com/${username}/${currentBook.slug}`,
-        },
+          'referer': `https://www.yuque.com/${username}/${currentBook.slug}`
+        }
       });
-      if (!markdownResponse.ok) {
-        throw new Error(`HTTP ${markdownResponse.status}`);
+      if (!lakeResponse.ok) {
+        throw new Error(`HTTP ${lakeResponse.status}`);
       }
 
-      let markdownBody = markdownResponse.body;
-      if (markdownBody == null) {
-        throw new Error('Response body is null');
-      }
+      const lakeBody = await lakeResponse.text();
       const safePath = filePath.replace(/[<>:"|?*]/g, '_');
-      const mimeType = isLake ? 'text/plain' : 'text/markdown';
-      const dataUrl = `data:${mimeType};charset=utf-8;base64,` + btoa(unescape(encodeURIComponent(markdownBody)));
+      const dataUrl = 'data:text/plain;charset=utf-8;base64,' + btoa(unescape(encodeURIComponent(lakeBody)));
 
       await new Promise((resolve, reject) => {
         chrome.downloads.download({
@@ -379,7 +397,7 @@ async function downloadSingleDoc(doc, ctx) {
     }
 
     progress.finished++;
-    sendProgress({
+    sendProgress(progress.tabId, {
       bookName: progress.bookName,
       current: progress.finished,
       total: progress.total,
@@ -390,7 +408,7 @@ async function downloadSingleDoc(doc, ctx) {
     return true;
   } catch (error) {
     progress.finished++;
-    sendProgress({
+    sendProgress(progress.tabId, {
       bookName: progress.bookName,
       current: progress.finished,
       total: progress.total,
