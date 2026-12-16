@@ -9,7 +9,6 @@
   let selectedBooks = [];
   let books = [];
   let isExporting = false;
-  let progressResetTimer;
 
   const iconUrl = chrome.runtime.getURL('icons/icon128.png');
 
@@ -566,31 +565,47 @@
       return;
     }
 
-    const { count = 0, failedBooks = [], failedDocuments = [], unconfirmedDocuments = [], error } = response;
-    if (response.success) {
-      showStatus(`批量导出完成！已下载 ${count} 个文件`, 'success');
+    const {
+      count = 0, bookWarnings = [], failedBooks = [], failedDocuments = [], unconfirmedDocuments = [], error
+    } = response;
+    const hasFailures = Boolean(error || failedBooks.length || failedDocuments.length);
+    const needsReview = Boolean(bookWarnings.length || unconfirmedDocuments.length);
+    if (response.success && !hasFailures && !needsReview) {
+      showStatus(count ? `批量导出完成，已确认下载 ${count} 个文件` : '所选知识库中没有可导出的文档', 'success');
       return;
     }
 
-    const hasFailures = Boolean(error || failedBooks.length || failedDocuments.length);
-    const heading = count ? '批量导出部分完成' : hasFailures ? '批量导出失败' : '下载结果待确认';
-    const counts = [`已下载 ${count} 个文件`];
-    if (failedBooks.length) counts.push(`${failedBooks.length} 个知识库读取失败`);
+    const missingDirectories = bookWarnings.filter(item => item.directoryError);
+    const otherWarnings = bookWarnings.filter(item => item.issues.length);
+    let heading = '导出结果待核对';
+    if (hasFailures) {
+      heading = count ? '批量导出部分完成' : '批量导出失败';
+    } else if (count && missingDirectories.length && !otherWarnings.length && !unconfirmedDocuments.length) {
+      heading = '文件下载完成';
+    }
+    const counts = [`已确认下载 ${count} 个文件`];
+    if (failedBooks.length) counts.push(`${failedBooks.length} 个知识库已跳过`);
+    if (missingDirectories.length) {
+      counts.push(`${missingDirectories.length} 个知识库未获取到目录结构，下载位置为对应知识库根目录`);
+    }
+    if (otherWarnings.length) counts.push(`${otherWarnings.length} 个知识库的目录或篇数需核对`);
     if (failedDocuments.length) counts.push(`${failedDocuments.length} 篇文档失败`);
     if (unconfirmedDocuments.length) counts.push(`${unconfirmedDocuments.length} 篇下载未确认`);
     showStatus(`${heading}：${counts.join('，')}`, hasFailures ? 'error' : 'info');
 
     const messages = [
-      ...failedBooks.map(item => `${item.bookName}：${item.error}`),
-      ...failedDocuments.map(item => `${item.bookName} / ${item.title}：${item.error}`),
-      ...unconfirmedDocuments.map(item => `${item.bookName} / ${item.title}：${item.error}`)
+      ...failedBooks.map(item => `已跳过 · ${item.bookName}：${item.error}`),
+      ...missingDirectories.map(item => `${item.bookName} · 未获取到目录结构（${item.directoryError}）`),
+      ...otherWarnings.flatMap(item => item.issues.map(issue => `需核对 · ${item.bookName}：${issue}`)),
+      ...failedDocuments.map(item => `失败 · ${item.bookName} / ${item.title}：${item.error}`),
+      ...unconfirmedDocuments.map(item => `未确认 · ${item.bookName} / ${item.title}：${item.error}`)
     ];
     if (error) messages.unshift(error);
     if (messages.length === 0) return;
 
     const details = document.createElement('details');
     const summary = document.createElement('summary');
-    summary.textContent = '查看失败和未确认项';
+    summary.textContent = '查看异常明细';
     const list = document.createElement('ul');
     for (const message of messages) {
       const item = document.createElement('li');
@@ -746,7 +761,6 @@
     isExporting = true;
     exportBtn.disabled = true;
     refreshBtn.disabled = true;
-    clearTimeout(progressResetTimer);
     hideStatus();
     progressFill.style.width = '0%';
     progressBar.classList.add('active');
@@ -766,11 +780,7 @@
       });
 
       showBatchResult(response);
-
-      progressResetTimer = setTimeout(() => {
-        progressBar.classList.remove('active');
-        progressFill.style.width = '0%';
-      }, 3000);
+      progressBar.classList.remove('active');
     } catch (error) {
       progressBar.classList.remove('active');
       if (!chrome.runtime?.id || /Extension context invalidated/i.test(error.message)) {
