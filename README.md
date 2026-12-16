@@ -1,6 +1,6 @@
 # 语雀知识库批量导出
 
-[![Version](https://img.shields.io/badge/version-2.1.1-brightgreen.svg)](#版本号)
+[![Version](https://img.shields.io/badge/version-2.2.0-brightgreen.svg)](#版本号)
 [![Chrome Extension](https://img.shields.io/badge/Chrome-浏览器扩展-blue.svg)](https://chrome.google.com/webstore)
 [![Edge Add-Ons](https://img.shields.io/badge/Edge-浏览器扩展-blue.svg)](https://microsoftedge.microsoft.com/addons/detail/%E8%AF%AD%E9%9B%80%E7%9F%A5%E8%AF%86%E5%BA%93%E6%89%B9%E9%87%8F%E5%AF%BC%E5%87%BA/dighgpfabpmfglojkecjejbeiifpjccb)
 
