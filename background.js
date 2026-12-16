@@ -1,3 +1,5 @@
+importScripts('yuque-request.js', 'folder-store.js', 'folder-writer.js', 'folder-session.js');
+
 const pendingDownloads = new Map();
 const DOWNLOAD_CHECK_INTERVAL_MS = 10000;
 const DOWNLOAD_CONFIRM_TIMEOUT_MS = 120000;
@@ -18,10 +20,18 @@ chrome.downloads.onChanged.addListener(({ id, state, error }) => {
 });
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (['getExportSettings', 'openExportSettings'].includes(request.action)) {
+    handleSettingsMessage(request, sender.tab).then(sendResponse).catch(error => {
+      sendResponse({ success: false, error: error.message });
+    });
+    return true;
+  }
+
   if (request.action === 'batchExport') {
     const requestWithTabId = {
       ...request,
-      tabId: request.tabId || sender.tab?.id
+      tabId: request.tabId || sender.tab?.id,
+      windowId: sender.tab?.windowId
     };
 
     handleBatchExport(requestWithTabId).then(result => {
@@ -42,20 +52,77 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   return false;
 });
 
-async function fetchTocData(username, book, cookieHeader) {
+function getSettingsBounds(parent, anchor, screen, windowHeight = 400) {
+  // 浏览器的目录写入授权框由窗口承载，过窄时会截断授权文案。
+  const width = Math.min(560, screen?.width || 560);
+  const height = Math.min(windowHeight, screen?.height || windowHeight);
+  const gap = 12;
+  // 使用屏幕坐标，副屏位于主屏左侧或上方时坐标可以为负数。
+  function clamp(value, start, size, length, screenStart, screenSize) {
+    const inWindow = Math.max(start, Math.min(value, start + size - length));
+    if (!Number.isFinite(screenStart) || !(screenSize > 0)) return Math.round(inWindow);
+    return Math.round(Math.max(screenStart, Math.min(inWindow, screenStart + screenSize - length)));
+  }
+
+  let left = parent.left + (parent.width - width) / 2;
+  let top = parent.top + (parent.height - height) / 2;
+  if (anchor) {
+    const before = anchor.left - gap - width;
+    const after = anchor.right + gap;
+    const start = Math.max(parent.left, screen?.left ?? parent.left);
+    const end = Math.min(parent.left + parent.width, (screen?.left ?? 0) + (screen?.width ?? Infinity));
+    if (before >= start) left = before;
+    else if (after + width <= end) left = after;
+    else left = anchor.x - width / 2;
+    top = anchor.top;
+  }
+  return {
+    width,
+    height,
+    left: clamp(left, parent.left, parent.width, width, screen?.left, screen?.width),
+    top: clamp(top, parent.top, parent.height, height, screen?.top, screen?.height)
+  };
+}
+
+async function openExportWindow(path, windowId, position) {
+  const parent = await new Promise((resolve, reject) => {
+    chrome.windows.get(windowId, win => {
+      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+      else resolve(win);
+    });
+  });
+  return new Promise((resolve, reject) => {
+    chrome.windows.create({
+      url: chrome.runtime.getURL(path),
+      type: 'popup',
+      ...getSettingsBounds(parent, position.anchor, position.screen, path === 'folder.html' ? 480 : 400),
+      focused: true
+    }, win => {
+      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+      else resolve(win);
+    });
+  });
+}
+
+async function handleSettingsMessage(request, tab) {
+  if (tab?.id == null) throw new Error('请从语雀页面打开导出设置');
+  if (request.action === 'openExportSettings') {
+    await openExportWindow('folder.html', tab.windowId, request);
+    return { success: true };
+  }
+  const { folder, enabled, concurrency, pollIntervalMs } = await folderStore.read();
+  const granted = folder && await folder.handle.queryPermission({ mode: 'readwrite' }) === 'granted';
+  return { success: true, enabled, folderId: folder?.id, name: folder?.handle.name, granted, concurrency, pollIntervalMs };
+}
+
+async function fetchTocData(username, book, cookieHeader, output) {
   const url = `https://www.yuque.com/${username}/${book.slug}`;
-  const response = await fetch(url, {
+  const html = await requestYuque(url, {
     headers: {
       'cookie': cookieHeader,
       'accept': 'text/html'
     }
-  });
-
-  if (!response.ok) {
-    throw new Error(`读取知识库目录失败: HTTP ${response.status}`);
-  }
-
-  const html = await response.text();
+  }, '读取知识库目录', { read: response => response.text(), output });
 
   const match = html.match(/window\.appData\s*=\s*JSON\.parse\(decodeURIComponent\("(.+?)"\)\)/);
   if (!match) {
@@ -75,19 +142,13 @@ async function fetchTocData(username, book, cookieHeader) {
   return pageBook.toc;
 }
 
-async function fetchBookOwnerMap(cookieHeader) {
-  const response = await fetch('https://www.yuque.com/api/mine/book_stacks', {
+async function fetchBookOwnerMap(cookieHeader, output) {
+  const data = await requestYuque('https://www.yuque.com/api/mine/book_stacks', {
     headers: {
       'accept': 'application/json',
       'cookie': cookieHeader,
     },
-  });
-
-  if (!response.ok) {
-    throw new Error(`读取知识库列表失败: HTTP ${response.status}`);
-  }
-
-  const data = await response.json();
+  }, '读取知识库列表', { output });
   if (!Array.isArray(data?.data)) throw new Error('语雀返回的知识库列表无效');
   const map = {};
   for (const stack of data.data) {
@@ -111,7 +172,27 @@ function buildUuidMap(tocItems) {
   return map;
 }
 
-function getItemPath(uuid, uuidMap) {
+// 同一节点始终复用分配的名称，只在同一父目录下处理重名。
+function createDirectoryNamer() {
+  const names = new Map();
+  const siblings = new Map();
+  return (id, title, parentPath = '') => {
+    if (names.has(id)) return names.get(id);
+    if (!siblings.has(parentPath)) siblings.set(parentPath, new Set());
+    const used = siblings.get(parentPath);
+    const base = sanitizeFilename(title);
+    let name = base;
+    let index = 1;
+    while (used.has(name.toLowerCase())) {
+      name = base + ' (' + index++ + ')';
+    }
+    used.add(name.toLowerCase());
+    names.set(id, name);
+    return name;
+  };
+}
+
+function getItemPath(uuid, uuidMap, directoryName) {
   const parts = [];
   const visited = new Set();
   let current = uuidMap[uuid];
@@ -122,23 +203,29 @@ function getItemPath(uuid, uuidMap) {
     const parent = uuidMap[current.parent_uuid];
     if (!parent) throw new Error('知识库目录缺少父节点');
     if (parent.type === 'TITLE') {
-      parts.unshift(sanitizeFilename(parent.title));
+      parts.unshift(parent);
     }
     current = parent;
   }
 
-  return parts.join('/');
+  let path = '';
+  for (const part of parts) {
+    const name = directoryName(part.uuid, part.title, path);
+    path = path ? path + '/' + name : name;
+  }
+  return path;
 }
 
 function buildDocPathMap(tocItems) {
   const uuidMap = buildUuidMap(tocItems);
   const docMap = Object.create(null);
+  const directoryName = createDirectoryNamer();
 
   for (const item of tocItems) {
     if (item.type === 'DOC') {
       if (!item.doc_id || !item.uuid) throw new Error('知识库目录缺少文档标识');
       if (docMap[item.doc_id]) throw new Error(`目录中有重复文档：${item.title || item.doc_id}`);
-      const dirPath = getItemPath(item.uuid, uuidMap);
+      const dirPath = getItemPath(item.uuid, uuidMap, directoryName);
       docMap[item.doc_id] = {
         slug: item.url,
         title: item.title,
@@ -150,21 +237,61 @@ function buildDocPathMap(tocItems) {
   return docMap;
 }
 
-function checkDocumentList(book, docsData, docPathMap, summary, directoryError) {
+async function fetchDocumentList(book, docPathMap, cookieHeader, output, summary, directoryError) {
+  const limit = 100;
+  const expected = book.items_count;
+  const missing = new Set(Object.keys(docPathMap));
   const byId = new Map();
-  for (const doc of docsData.data) {
-    if (!doc?.id) throw new Error('文档列表缺少文档标识');
-    if (doc.book_id != null && String(doc.book_id) !== String(book.id)) {
-      throw new Error('文档列表与所选知识库不匹配');
+  const issues = [];
+  let offset = 0;
+  let total = -1;
+  let hasMore = false;
+  while (true) {
+    if (output?.error) throw output.error;
+    const url = `https://www.yuque.com/api/docs?book_id=${book.id}&limit=${limit}&offset=${offset}`;
+    let page;
+    try {
+      page = await requestYuque(url, {
+        headers: { 'accept': 'application/json', 'cookie': cookieHeader }
+      }, '读取文档列表', { output });
+      if (!Array.isArray(page?.data)) throw new Error('语雀返回的文档列表无效');
+      for (const doc of page.data) {
+        if (!doc?.id) throw new Error('文档列表缺少文档标识');
+        if (doc.book_id != null && String(doc.book_id) !== String(book.id)) {
+          throw new Error('文档列表与所选知识库不匹配');
+        }
+      }
+    } catch (error) {
+      if (!offset || output?.error) throw error;
+      issues.push(`文档列表可能不完整，从第 ${offset + 1} 条开始读取失败：${error.message}`);
+      break;
     }
-    byId.set(String(doc.id), doc);
+    if (Number.isInteger(page.meta?.total) && page.meta.total >= 0) total = page.meta.total;
+    if (!page.data.length) {
+      if (hasMore || page.meta?.has_more === true) issues.push('接口提示还有文档，但返回了空列表');
+      break;
+    }
+    const previousSize = byId.size;
+    for (const doc of page.data) {
+      const id = String(doc.id);
+      byId.set(id, doc);
+      missing.delete(id);
+    }
+    if (byId.size === previousSize) {
+      issues.push('语雀返回了重复页，已停止翻页，请核对文档列表是否完整');
+      break;
+    }
+    // 偏移量按接口实际返回的条数推进，不受跨页重复记录影响。
+    offset += page.data.length;
+    if (page.meta?.has_more === false) break;
+    hasMore = page.meta?.has_more === true;
+    const shortOfCount = byId.size < expected || byId.size < total || missing.size > 0;
+    const fullPage = page.data.length === limit && total < 0;
+    if (!shortOfCount && !fullPage && !hasMore) break;
   }
 
-  const issues = [];
-  const duplicates = docsData.data.length - byId.size;
+  const duplicates = offset - byId.size;
   if (duplicates) issues.push(`已跳过 ${duplicates} 条重复记录`);
-  const expected = book.items_count;
-  const total = docsData.meta?.total;
   if (Number.isInteger(expected) && expected >= 0 && expected !== byId.size) {
     issues.push(`知识库标记 ${expected} 篇，列表实际读取 ${byId.size} 篇`);
   }
@@ -206,8 +333,15 @@ async function handleBatchExport(request) {
     unconfirmedDocuments: []
   };
 
+  let output;
+  const started = Date.now();
+  // 长时间轮询或按限流要求等待时，仍定期向原面板报告进度。
+  const elapsedTimer = setInterval(() => {
+    sendProgress(tabId, { elapsedSeconds: Math.floor((Date.now() - started) / 1000) });
+  }, 15000);
   try {
     if (!bookList.length) throw new Error('请先选择知识库');
+    output = await openFolderSession(request);
     await new Promise((resolve, reject) => {
       chrome.tabs.get(tabId, (tab) => {
         if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
@@ -227,14 +361,16 @@ async function handleBatchExport(request) {
 
     const cookieHeader = cookieResponse.cookie;
 
-    const ownerMap = await fetchBookOwnerMap(cookieHeader);
+    const ownerMap = await fetchBookOwnerMap(cookieHeader, output);
 
     const concurrency = Math.max(1, Number(options.concurrency) || 1);
     // 每批并发任务之间的间隔（毫秒），给语雀服务器留出喘息时间
     const batchGapMs = 1000;
     let totalCount = 0;
 
+    const bookDirectoryName = createDirectoryNamer();
     for (let bi = 0; bi < bookList.length; bi++) {
+      if (output?.error) throw output.error;
       const currentBook = bookList[bi];
 
       const username = ownerMap[currentBook.id];
@@ -247,7 +383,7 @@ async function handleBatchExport(request) {
       let docPathMap = Object.create(null);
       let directoryError;
       try {
-        const tocItems = await fetchTocData(username, currentBook, cookieHeader);
+        const tocItems = await fetchTocData(username, currentBook, cookieHeader, output);
         docPathMap = buildDocPathMap(tocItems);
       } catch (error) {
         directoryError = error.message || '无法读取知识库目录';
@@ -255,19 +391,9 @@ async function handleBatchExport(request) {
 
       let docs;
       try {
-        const docsResponse = await fetch(`https://www.yuque.com/api/docs?book_id=${currentBook.id}`, {
-          headers: {
-            'accept': 'application/json',
-            'cookie': cookieHeader
-          }
-        });
-        if (!docsResponse.ok) {
-          throw new Error(`读取文档列表失败: HTTP ${docsResponse.status}`);
-        }
-        const docsData = await docsResponse.json();
-        if (!Array.isArray(docsData?.data)) throw new Error('语雀返回的文档列表无效');
-        docs = checkDocumentList(currentBook, docsData, docPathMap, summary, directoryError);
+        docs = await fetchDocumentList(currentBook, docPathMap, cookieHeader, output, summary, directoryError);
       } catch (error) {
+        if (output?.error) throw output.error;
         summary.failedBooks.push({ bookName: currentBook.name, error: error.message });
         continue;
       }
@@ -278,6 +404,7 @@ async function handleBatchExport(request) {
 
       totalCount += docs.length;
 
+      const bookDirectory = bookDirectoryName(currentBook.id, currentBook.name);
       const ctx = {
         tabId,
         finished: 0,
@@ -297,8 +424,8 @@ async function handleBatchExport(request) {
       });
 
       const results = await mapWithConcurrency(docs, concurrency, (doc) => downloadSingleDoc(doc, {
-        currentBook, docPathMap, username, options, cookieHeader, ctx,
-      }), batchGapMs);
+        currentBook, bookDirectory, docPathMap, username, options, cookieHeader, ctx, output
+      }), batchGapMs, () => Boolean(output?.error));
       let successCount = 0;
       results.forEach((result, index) => {
         if (result.state === 'complete') {
@@ -315,6 +442,7 @@ async function handleBatchExport(request) {
         else summary.failedDocuments.push(entry);
       });
       summary.count += successCount;
+      if (output?.error) throw output.error;
 
       sendProgress(tabId, {
         bookName: currentBook.name,
@@ -347,7 +475,16 @@ async function handleBatchExport(request) {
       done: true,
     });
 
-    return { ...summary, success: false, error: error.message };
+    return {
+      ...summary,
+      success: false,
+      error: error.message,
+      cancelled: error.name === 'AbortError',
+      writeUnconfirmed: output?.error === error && summary.unconfirmedDocuments.length > 0
+    };
+  } finally {
+    clearInterval(elapsedTimer);
+    output?.close?.();
   }
 }
 
@@ -364,12 +501,13 @@ function sendProgress(tabId, data) {
 
 // 分批并发：每批至多 limit 个任务同时运行，批与批之间停顿 gapMs
 // 返回与 items 同序的结果数组。控制批次以减轻服务器压力。
-async function mapWithConcurrency(items, limit, worker, gapMs = 0) {
+async function mapWithConcurrency(items, limit, worker, gapMs = 0, stopped = () => false) {
   const results = new Array(items.length);
   limit = Math.max(1, limit);
   const batchCount = Math.ceil(items.length / limit);
 
   for (let b = 0; b < batchCount; b++) {
+    if (stopped()) break;
     const start = b * limit;
     const end = Math.min(start + limit, items.length);
 
@@ -399,11 +537,11 @@ function isLoginUrl(url) {
   return /^\/(?:login|signin|sign_in|users\/sign_in)(?:\/|$)/i.test(new URL(url).pathname);
 }
 
-function validateDownload(item, format, filename) {
+function checkFileMetadata(item, format) {
   const mime = (item.mime || '').split(';')[0].trim().toLowerCase();
   if (['text/html', 'application/xhtml+xml', 'application/json', 'text/json', 'application/xml', 'text/xml'].includes(mime) ||
       mime.endsWith('+json')) {
-    return { state: 'failed', error: `下载到网页或接口响应 (${mime})，请检查登录状态和下载列表` };
+    return { state: 'failed', error: `收到网页或接口响应 (${mime})，请检查登录状态和导出权限` };
   }
   if (format !== 'lake' && item.finalUrl) {
     try {
@@ -423,6 +561,13 @@ function validateDownload(item, format, filename) {
   if (!types.includes(mime) && !['application/octet-stream', 'binary/octet-stream'].includes(mime)) {
     return { state: 'unconfirmed', error: `文件类型与 ${ext} 不符或未知 (${mime || '无类型'})，请检查文件` };
   }
+  return null;
+}
+
+function validateDownload(item, format, filename) {
+  const issue = checkFileMetadata(item, format);
+  if (issue) return issue;
+  const { ext } = EXPORT_FORMATS[format];
   if (!item.filename) return { state: 'unconfirmed', error: '无法确认文件保存位置' };
   const actual = '/' + item.filename.replace(/\\/g, '/');
   const expected = '/' + filename;
@@ -508,7 +653,7 @@ async function saveDownload(url, filename, format) {
 }
 
 async function downloadSingleDoc(doc, ctx) {
-  const { currentBook, docPathMap, username, options, cookieHeader, ctx: progress } = ctx;
+  const { currentBook, docPathMap, username, options, cookieHeader, ctx: progress, output } = ctx;
   const tocInfo = docPathMap[doc.id];
   const title = doc.title || '未命名';
   let result;
@@ -520,7 +665,7 @@ async function downloadSingleDoc(doc, ctx) {
       throw new Error('不支持的导出格式');
     }
 
-    let filePath = sanitizeFilename(currentBook.name);
+    let filePath = ctx.bookDirectory;
     if (tocInfo?.path) {
       filePath += '/' + tocInfo.path;
     }
@@ -548,23 +693,16 @@ async function downloadSingleDoc(doc, ctx) {
       };
       if (csrfToken) exportHeaders['x-csrf-token'] = csrfToken;
 
-      // Markdown 与语雀网页使用相同的轮询间隔和等待上限。
-      const pollIntervalMs = isMarkdown ? 5000 : 3000;
-      const maxAttempts = isMarkdown ? 132 : 3;
+      // 等待上限包含请求、重试与轮询间隔，避免慢任务仅因前几次仍在排队就失败。
+      const pollIntervalMs = folderStore.normalizePollIntervalMs(options.pollIntervalMs);
+      const deadline = Date.now() + (isMarkdown ? 660000 : 180000);
       let exportResult = null;
-      for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        const exportResponse = await fetch(`https://www.yuque.com/api/docs/${doc.id}/export`, {
+      while (Date.now() < deadline) {
+        const exportData = await requestYuque(`https://www.yuque.com/api/docs/${doc.id}/export`, {
           method: 'POST',
-          credentials: 'include',
           headers: exportHeaders,
           body: JSON.stringify(exportPayload)
-        });
-
-        if (!exportResponse.ok) {
-          throw new Error(`导出请求失败: HTTP ${exportResponse.status}`);
-        }
-
-        const exportData = await exportResponse.json();
+        }, '导出请求', { deadline, output });
         const result = exportData?.data;
         if (result?.state === 'success') {
           if (typeof result.url !== 'string' || !result.url.trim()) {
@@ -576,18 +714,16 @@ async function downloadSingleDoc(doc, ctx) {
         if (result?.state === 'error' || result?.state === 'failed') {
           throw new Error(result.error || result.message || '语雀导出失败');
         }
-        if (isMarkdown && !['pending', 'processing'].includes(result?.state)) {
-          if (typeof result?.state !== 'string' || !result.state.trim()) {
-            throw new Error('语雀未返回 Markdown 导出任务状态');
-          }
-          throw new Error(`语雀返回了未知的 Markdown 导出任务状态: ${result.state}`);
+        if (!['pending', 'processing'].includes(result?.state)) {
+          throw new Error(`语雀返回了未知的导出任务状态：${result?.state || '空'}`);
         }
-
-        if (attempt + 1 < maxAttempts) await sleep(pollIntervalMs);
+        const remaining = deadline - Date.now();
+        if (remaining <= pollIntervalMs) break;
+        await sleep(pollIntervalMs);
       }
 
       if (!exportResult?.url) {
-        throw new Error('导出超时或失败');
+        throw new Error('等待语雀生成文件超时，请稍后重试');
       }
 
       let downloadUrl = exportResult.url;
@@ -595,23 +731,25 @@ async function downloadSingleDoc(doc, ctx) {
         downloadUrl = 'https://www.yuque.com' + downloadUrl;
       }
 
-      result = await saveDownload(downloadUrl, filePath, format);
+      result = output
+        ? await saveExportToFolder(output, filePath, format, downloadUrl)
+        : await saveDownload(downloadUrl, filePath, format);
 
     } else {
       const downloadUrl = `https://www.yuque.com/${username}/${currentBook.slug}/${doc.slug}/lake?attachment=true`;
 
-      const lakeResponse = await fetch(downloadUrl, {
-        credentials: 'include'
+      const lakeBody = await requestYuque(downloadUrl, {}, '读取 Lake 文档', {
+        read: readLakeBody,
+        bodyTimeout: 120000,
+        output
       });
-      if (!lakeResponse.ok) {
-        throw new Error(`HTTP ${lakeResponse.status}`);
+      if (output) {
+        result = await output.write(filePath, new Blob([lakeBody]));
+      } else {
+        // text/plain 会让 Chromium 将自定义的 .lake 后缀改成 .txt。
+        const dataUrl = 'data:application/octet-stream;base64,' + btoa(unescape(encodeURIComponent(lakeBody)));
+        result = await saveDownload(dataUrl, filePath, format);
       }
-
-      const lakeBody = await readLakeBody(lakeResponse);
-      // text/plain 会让 Chromium 将自定义的 .lake 后缀改成 .txt。
-      const dataUrl = 'data:application/octet-stream;base64,' + btoa(unescape(encodeURIComponent(lakeBody)));
-
-      result = await saveDownload(dataUrl, filePath, format);
     }
   } catch (error) {
     result = { state: 'failed', error: error.message };
@@ -633,10 +771,20 @@ async function downloadSingleDoc(doc, ctx) {
 }
 
 function sanitizeFilename(name) {
-  return name.replace(/[<>:"/\\|?*]/g, '_').replace(/\s+/g, '_');
+  let value = String(name || '').normalize('NFC').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  // 为扩展名和自动编号预留空间，截断时保留完整的 Unicode 字符。
+  const encoder = new TextEncoder();
+  if (encoder.encode(value).length > 200) {
+    let length = 0;
+    let end = 0;
+    for (const character of value) {
+      length += encoder.encode(character).length;
+      if (length > 200) break;
+      end += character.length;
+    }
+    value = value.slice(0, end);
+  }
+  value = value.replace(/[. ]+$/, '') || '未命名';
+  if (/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(value)) value = '_' + value;
+  return value;
 }
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-

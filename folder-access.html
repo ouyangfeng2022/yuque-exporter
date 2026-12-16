@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>确认导出位置</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; padding: 26px; display: flex; flex-direction: column; gap: 16px; font: 14px/1.6 system-ui, sans-serif; color: #1f2937; }
+    header, footer { display: flex; align-items: center; gap: 10px; }
+    h1 { margin: 0; font-size: 18px; }
+    p { margin: 0; color: #526070; }
+    #folder { background: #f3f6f8; padding: 12px; border-radius: 8px; overflow-wrap: anywhere; font-weight: 600; }
+    footer { margin-top: auto; justify-content: flex-end; }
+    button { font: inherit; border: 0; border-radius: 7px; padding: 8px 16px; cursor: pointer; color: #374151; background: #f3f4f6; }
+    #allow { color: white; background: #111827; }
+    button:disabled { opacity: .5; cursor: default; }
+  </style>
+</head>
+<body>
+  <header><img src="icons/icon48.png" width="28" height="28" alt=""><h1 id="title">确认导出位置</h1></header>
+  <div id="folder">正在读取文件夹…</div>
+  <p id="status" role="status">正在检查写入权限…</p>
+  <footer>
+    <button id="cancel">取消导出</button>
+    <button id="allow" disabled>授权并继续导出</button>
+  </footer>
+  <script src="folder-store.js"></script>
+  <script src="folder-writer.js"></script>
+  <script src="folder-access.js"></script>
+</body>
+</html>

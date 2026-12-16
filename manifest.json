@@ -8,7 +8,10 @@
     "downloads"
   ],
   "host_permissions": [
-    "https://www.yuque.com/*"
+    "https://www.yuque.com/*",
+    "https://lark-temp.oss-cn-hangzhou.aliyuncs.com/*",
+    "https://cdn.nlark.com/*",
+    "https://cdn.yuque.com/*"
   ],
   "action": {
     "default_popup": "popup.html",
@@ -25,6 +28,7 @@
       ],
       "js": [
         "content.js",
+        "yuque-request.js",
         "ui.js"
       ]
     }
