@@ -219,6 +219,30 @@ Lake 是语雀原生格式，如果你需要标准 Markdown，在格式中选择
 
 版本的唯一权威来源是 [`manifest.json`](./manifest.json) 中的 `"version"` 字段，README 顶部的版本徽章与之保持同步。每次发版时同步更新这两处即可。
 
+## 自动提交 Edge 商店审核
+
+维护者在 GitHub 发布正式 Release 时，[Edge Add-ons 工作流](./.github/workflows/edge-addons.yml) 会上传同一个 ZIP 并提交审核。工作流跳过草稿及预发布版。它会发布当前产品草稿，发版前请确认 Partner Center 中没有尚未准备发布的商店信息改动。
+
+### 首次配置
+
+按[微软的发布 API 说明](https://learn.microsoft.com/en-us/microsoft-edge/extensions/update/api/using-addons-api)在 Partner Center 的 Microsoft Edge → Publish API 启用 v1.1，将以下三项分别保存到 GitHub 仓库的 Settings → Secrets and variables → Actions → New repository secret。
+
+| Secret | 从哪里获取 |
+| --- | --- |
+| `EDGE_PRODUCT_ID` | 扩展概览 → Extension identity → Product ID，使用带连字符的 GUID。商店公开链接中的扩展 ID 不适用。 |
+| `EDGE_CLIENT_ID` | Publish API 页面中的 Client ID |
+| `EDGE_API_KEY` | Publish API 页面生成的 API Key，到期前更新此 Secret |
+
+### 发版与补交
+
+1. 确认版本提交已经合入 `main`，推送形如 `2.2.0-release` 的标签。版本号须与安装包中的 `manifest.json` 一致。
+2. 在发布前上传 `yuque-export-extension.zip`。安装包根目录包含 `manifest.json`、项目根目录的 JS、HTML 文件及 `icons/` 中已提交的图标。工作流会校验 Release 附件的 SHA256 和标签中的文件。
+3. 通过 GitHub 网页或本机 `gh release create` 发布正式版本。在 Actions → Edge Add-ons 查看结果。成功表示微软已创建审核提交，上架状态以 Partner Center 为准。
+
+补交已有版本时，在 Actions → Edge Add-ons → Run workflow 选择 `main`，填写版本标签。默认只做模拟测试和安装包校验，不读取微软凭据。需要提交时取消勾选「只校验安装包」。若上传或提交超时，先确认 Partner Center 中的状态，避免重复提交。
+
+如果未来使用其他工作流的默认 `GITHUB_TOKEN` 创建 Release，请在该流程中显式触发 `workflow_dispatch`，参见 [GitHub 工作流触发规则](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)。
+
 ## 免责声明
 
 本扩展仅供个人学习使用。请遵守语雀服务条款，勿用于商业用途或侵犯他人权益。

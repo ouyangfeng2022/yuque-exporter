@@ -1,0 +1,56 @@
+name: Edge Add-ons
+run-name: Edge ${{ inputs.tag || github.event.release.tag_name }} · ${{ inputs.dry_run && '仅校验' || '提交审核' }}
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已发布的正式版本标签，例如 2.2.0-release
+        required: true
+        type: string
+      dry_run:
+        description: 只校验安装包，不上传或提交审核
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edge-addons
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - name: 读取主分支发布脚本和版本标签
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 测试提交逻辑（模拟微软接口）
+        run: node tests/edge-addons.js
+
+      - name: 下载并核对正式版安装包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/check-edge-release.js
+
+      - name: 上传至 Partner Center 并提交审核
+        if: github.event_name == 'release' || inputs.dry_run == false
+        env:
+          EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
+        run: node .github/scripts/submit-edge.js
